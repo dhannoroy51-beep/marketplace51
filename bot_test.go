@@ -24,6 +24,8 @@ type fakeTelegram struct {
 	requestErr   error
 	sent         []tgbotapi.MessageConfig
 	requestTypes []string
+	rendered     []renderedMessage
+	callbacks    []tgbotapi.CallbackConfig
 	updates      chan tgbotapi.Update
 	stopped      bool
 	stopOnce     sync.Once
@@ -58,6 +60,12 @@ func (f *fakeTelegram) Send(c tgbotapi.Chattable) (tgbotapi.Message, error) {
 	}
 
 	f.sent = append(f.sent, message)
+	f.rendered = append(f.rendered, renderedMessage{
+		ChatID:   message.ChatID,
+		Text:     message.Text,
+		Keyboard: keyboardOf(message.ReplyMarkup),
+	})
+
 	return tgbotapi.Message{Text: message.Text}, nil
 }
 
@@ -70,7 +78,72 @@ func (f *fakeTelegram) Request(c tgbotapi.Chattable) (*tgbotapi.APIResponse, err
 		return nil, f.requestErr
 	}
 
+	if callback, ok := c.(tgbotapi.CallbackConfig); ok {
+		f.callbacks = append(f.callbacks, callback)
+	}
+
+	if edit, ok := c.(tgbotapi.EditMessageTextConfig); ok {
+		f.rendered = append(f.rendered, renderedMessage{
+			ChatID:   edit.ChatID,
+			Text:     edit.Text,
+			Keyboard: edit.ReplyMarkup,
+			Edited:   true,
+		})
+	}
+
 	return &tgbotapi.APIResponse{Ok: true}, nil
+}
+
+// renderedMessage is one message the bot produced, whether sent or edited.
+type renderedMessage struct {
+	ChatID   int64
+	Text     string
+	Keyboard *tgbotapi.InlineKeyboardMarkup
+	Edited   bool
+}
+
+// keyboardOf normalises the interface-typed ReplyMarkup field.
+func keyboardOf(markup any) *tgbotapi.InlineKeyboardMarkup {
+	keyboard, _ := markup.(*tgbotapi.InlineKeyboardMarkup)
+	return keyboard
+}
+
+// lastRendered returns the most recent message the bot produced.
+func (f *fakeTelegram) lastRendered() renderedMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.rendered) == 0 {
+		return renderedMessage{}
+	}
+
+	return f.rendered[len(f.rendered)-1]
+}
+
+// renderedTexts lists every message text in the order it was produced.
+func (f *fakeTelegram) renderedTexts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	texts := make([]string, 0, len(f.rendered))
+	for _, message := range f.rendered {
+		texts = append(texts, message.Text)
+	}
+
+	return texts
+}
+
+// lastCallbackText returns the notice attached to the most recent callback
+// acknowledgement, or an empty string when none was shown.
+func (f *fakeTelegram) lastCallbackText() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.callbacks) == 0 {
+		return ""
+	}
+
+	return f.callbacks[len(f.callbacks)-1].Text
 }
 
 func (f *fakeTelegram) GetUpdatesChan(tgbotapi.UpdateConfig) tgbotapi.UpdatesChannel {
@@ -112,6 +185,8 @@ func typeName(c tgbotapi.Chattable) string {
 		return "SetMyCommands"
 	case tgbotapi.CallbackConfig:
 		return "Callback"
+	case tgbotapi.EditMessageTextConfig:
+		return "EditMessageText"
 	case tgbotapi.MessageConfig:
 		return "Message"
 	default:
@@ -120,10 +195,16 @@ func typeName(c tgbotapi.Chattable) string {
 }
 
 func newTestBot(api telegramClient, db *Database) *Bot {
-	return newTestBotWithStore(api, db, newFakeUserStore())
+	categories, products := newFakeCatalog()
+	return newTestBotWithCatalog(api, db, newFakeUserStore(), categories, products)
 }
 
 func newTestBotWithStore(api telegramClient, db *Database, store UserStore) *Bot {
+	categories, products := newFakeCatalog()
+	return newTestBotWithCatalog(api, db, store, categories, products)
+}
+
+func newTestBotWithCatalog(api telegramClient, db *Database, store UserStore, categories CategoryStore, products ProductStore) *Bot {
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	cfg := &Config{
 		BotToken:        testBotToken,
@@ -133,7 +214,7 @@ func newTestBotWithStore(api telegramClient, db *Database, store UserStore) *Bot
 		ShutdownTimeout: time.Second,
 	}
 
-	return newBot(api, cfg, logger, db, store)
+	return newBot(api, cfg, logger, db, store, categories, products)
 }
 
 func commandUpdate(command string) tgbotapi.Update {

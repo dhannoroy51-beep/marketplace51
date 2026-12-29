@@ -55,14 +55,30 @@ func run() error {
 	defer closeDatabase(db, logger)
 
 	users := NewMongoUserStore(db)
+	categories := NewMongoCategoryStore(db)
+	products := NewMongoProductStore(db)
+
 	indexCtx, cancelIndexes := context.WithTimeout(ctx, mongoConnectTimeout)
 	defer cancelIndexes()
+
 	if err := users.EnsureIndexes(indexCtx); err != nil {
 		return fmt.Errorf("prepare users collection: %w", err)
 	}
-	logger.Info("users collection ready", "collection", usersCollection, "index", telegramIDIndex)
+	if err := categories.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("prepare categories collection: %w", err)
+	}
+	if err := products.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("prepare products collection: %w", err)
+	}
 
-	bot, err := NewBot(cfg, logger, db, users)
+	logger.Info("catalogue indexes ready",
+		"collections", []string{usersCollection, categoriesCollection, productsCollection},
+		"user_index", telegramIDIndex,
+		"category_indexes", []string{categorySlugIndex, categoryNameKeyIndex},
+		"product_indexes", []string{productCategoryIndex, productCategoryAvailabilityIndex, productUniqueNameIndex},
+	)
+
+	bot, err := NewBot(cfg, logger, db, users, categories, products)
 	if err != nil {
 		return err
 	}
