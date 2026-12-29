@@ -54,6 +54,15 @@ func ConnectMongo(ctx context.Context, cfg *Config, logger *slog.Logger) (*Datab
 	return &Database{client: client, db: client.Database(cfg.MongoDatabase)}, nil
 }
 
+// Collection returns a handle to a collection in the application database.
+// It returns nil when the database is not connected.
+func (d *Database) Collection(name string) *mongo.Collection {
+	if d == nil || d.db == nil {
+		return nil
+	}
+	return d.db.Collection(name)
+}
+
 // Ping reports whether the deployment is reachable right now.
 func (d *Database) Ping(ctx context.Context) error {
 	if d == nil || d.client == nil {

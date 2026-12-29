@@ -20,3 +20,5 @@ services:
         value: "20"
       - key: LOG_LEVEL
         value: info
+      - key: ADMIN_TELEGRAM_ID
+        sync: false

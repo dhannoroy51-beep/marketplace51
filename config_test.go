@@ -39,6 +39,9 @@ func TestLoadConfigUsesDefaults(t *testing.T) {
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %v, want info", cfg.LogLevel)
 	}
+	if cfg.AdminTelegramID != 0 {
+		t.Errorf("AdminTelegramID = %d, want 0 (admin commands disabled)", cfg.AdminTelegramID)
+	}
 }
 
 func TestLoadConfigReadsOverrides(t *testing.T) {
@@ -49,6 +52,7 @@ func TestLoadConfigReadsOverrides(t *testing.T) {
 		"POLL_TIMEOUT_SECONDS":     "15",
 		"SHUTDOWN_TIMEOUT_SECONDS": "5",
 		"LOG_LEVEL":                "debug",
+		"ADMIN_TELEGRAM_ID":        "555000111",
 	}))
 	if err != nil {
 		t.Fatalf("loadConfig() error = %v", err)
@@ -65,6 +69,9 @@ func TestLoadConfigReadsOverrides(t *testing.T) {
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want debug", cfg.LogLevel)
+	}
+	if cfg.AdminTelegramID != 555000111 {
+		t.Errorf("AdminTelegramID = %d, want 555000111", cfg.AdminTelegramID)
 	}
 }
 
@@ -89,6 +96,8 @@ func TestLoadConfigRejectsInvalidInput(t *testing.T) {
 		{"negative shutdown timeout", func(env map[string]string) { env["SHUTDOWN_TIMEOUT_SECONDS"] = "-1" }, "SHUTDOWN_TIMEOUT_SECONDS"},
 		{"unknown log level", func(env map[string]string) { env["LOG_LEVEL"] = "verbose" }, "LOG_LEVEL"},
 		{"invalid database name", func(env map[string]string) { env["MONGODB_DATABASE"] = "bad name" }, "MONGODB_DATABASE"},
+		{"non numeric admin id", func(env map[string]string) { env["ADMIN_TELEGRAM_ID"] = "admin" }, "ADMIN_TELEGRAM_ID"},
+		{"zero admin id", func(env map[string]string) { env["ADMIN_TELEGRAM_ID"] = "0" }, "ADMIN_TELEGRAM_ID"},
 	}
 
 	for _, tt := range tests {

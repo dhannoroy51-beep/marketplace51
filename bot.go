@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,10 +15,13 @@ import (
 )
 
 const (
-	commandStart  = "start"
-	commandHelp   = "help"
-	commandPing   = "ping"
-	commandStatus = "status"
+	commandStart   = "start"
+	commandHelp    = "help"
+	commandPing    = "ping"
+	commandStatus  = "status"
+	commandProfile = "profile"
+	commandBlock   = "block"
+	commandUnblock = "unblock"
 
 	// telegramClientGrace keeps the HTTP timeout above the long-poll window so
 	// GetUpdates is not cancelled before Telegram replies.
@@ -34,6 +40,7 @@ The catalogue is being prepared. In the meantime:
 const helpText = `<b>Available commands</b>
 
 /start — open the marketplace
+/profile — your account details
 /help — show this message
 /ping — check that the bot is responsive
 /status — bot uptime and database health
@@ -43,6 +50,18 @@ Product browsing, checkout and instant delivery are coming soon.`
 const fallbackText = `I only understand commands right now. Send /help to see the list.`
 
 const unknownCommandText = `Unknown command. Send /help to see what I can do.`
+
+const blockedText = `<b>Account blocked</b>
+
+Your account is blocked, so marketplace features are unavailable.
+
+If you think this is a mistake, contact the marketplace administrator.`
+
+const registrationErrorText = `I could not load your account just now. Please try again in a moment.`
+
+const adminOnlyText = `That command is restricted to marketplace administrators.`
+
+const blockUsageText = `Usage: <code>/block &lt;telegram_id&gt;</code> or <code>/unblock &lt;telegram_id&gt;</code>`
 
 // telegramClient is the slice of tgbotapi.BotAPI the bot depends on. Keeping
 // it narrow lets the handlers be tested without network access.
@@ -60,12 +79,13 @@ type Bot struct {
 	cfg       *Config
 	log       *slog.Logger
 	db        *Database
+	users     UserStore
 	startedAt time.Time
 }
 
 // NewBot authenticates against Telegram and returns a ready bot. Authentication
 // is a real API call, so an invalid token fails here rather than at runtime.
-func NewBot(cfg *Config, logger *slog.Logger, db *Database) (*Bot, error) {
+func NewBot(cfg *Config, logger *slog.Logger, db *Database, users UserStore) (*Bot, error) {
 	client := &http.Client{Timeout: cfg.PollTimeout + telegramClientGrace}
 
 	api, err := tgbotapi.NewBotAPIWithClient(cfg.BotToken, tgbotapi.APIEndpoint, client)
@@ -73,15 +93,16 @@ func NewBot(cfg *Config, logger *slog.Logger, db *Database) (*Bot, error) {
 		return nil, fmt.Errorf("authenticate with telegram: %w", redactSecret(err, cfg.BotToken))
 	}
 
-	return newBot(api, cfg, logger, db), nil
+	return newBot(api, cfg, logger, db, users), nil
 }
 
-func newBot(api telegramClient, cfg *Config, logger *slog.Logger, db *Database) *Bot {
+func newBot(api telegramClient, cfg *Config, logger *slog.Logger, db *Database, users UserStore) *Bot {
 	return &Bot{
 		api:       api,
 		cfg:       cfg,
 		log:       logger,
 		db:        db,
+		users:     users,
 		startedAt: time.Now(),
 	}
 }
@@ -125,6 +146,7 @@ func (b *Bot) Run(ctx context.Context) error {
 func (b *Bot) registerCommands() {
 	commands := []tgbotapi.BotCommand{
 		{Command: commandStart, Description: "Open the marketplace"},
+		{Command: commandProfile, Description: "Show your account details"},
 		{Command: commandHelp, Description: "List available commands"},
 		{Command: commandPing, Description: "Check that the bot is responsive"},
 		{Command: commandStatus, Description: "Show bot and database status"},
@@ -161,37 +183,155 @@ func (b *Bot) handleMessage(ctx context.Context, message *tgbotapi.Message) {
 		return
 	}
 
-	if message.From != nil && message.From.IsBot {
+	if message.From == nil {
+		b.log.Debug("ignoring message without a sender", "chat_id", message.Chat.ID)
+		return
+	}
+
+	if message.From.IsBot {
 		b.log.Debug("ignoring message from another bot", "chat_id", message.Chat.ID)
 		return
 	}
 
-	if command := commandFrom(message); command != "" {
-		b.handleCommand(ctx, message, command)
+	// Every interaction refreshes the account: /start registers new users, and
+	// returning users have their profile fields and activity timestamp updated.
+	user, err := b.registerUser(ctx, message.From)
+	if err != nil {
+		b.log.Error("could not register user", "telegram_id", message.From.ID, "error", b.sanitize(err))
+		b.send(ctx, message.Chat.ID, registrationErrorText)
 		return
 	}
 
-	if message.Chat.IsPrivate() && message.Text != "" {
+	if user.IsBlocked() && !b.isAdmin(user.TelegramID) {
+		b.log.Info("blocked user denied access", "telegram_id", user.TelegramID)
+		b.send(ctx, message.Chat.ID, blockedText)
+		return
+	}
+
+	command := commandFrom(message)
+	switch {
+	case command != "":
+		b.handleCommand(ctx, message, command, user)
+	case message.Chat.IsPrivate() && message.Text != "":
 		b.send(ctx, message.Chat.ID, fallbackText)
-		return
+	default:
+		b.log.Debug("ignoring message", "chat_id", message.Chat.ID)
 	}
-
-	b.log.Debug("ignoring message", "chat_id", message.Chat.ID)
 }
 
-func (b *Bot) handleCommand(ctx context.Context, message *tgbotapi.Message, command string) {
+func (b *Bot) handleCommand(ctx context.Context, message *tgbotapi.Message, command string, user User) {
 	switch command {
 	case commandStart:
 		b.send(ctx, message.Chat.ID, welcomeText)
+	case commandProfile:
+		b.handleProfile(ctx, message.Chat.ID, user)
 	case commandHelp:
 		b.send(ctx, message.Chat.ID, helpText)
 	case commandPing:
 		b.send(ctx, message.Chat.ID, fmt.Sprintf("Pong. Uptime: %s", formatUptime(time.Since(b.startedAt))))
 	case commandStatus:
 		b.handleStatus(ctx, message.Chat.ID)
+	case commandBlock:
+		b.handleStatusChange(ctx, message, UserStatusBlocked)
+	case commandUnblock:
+		b.handleStatusChange(ctx, message, UserStatusActive)
 	default:
 		b.send(ctx, message.Chat.ID, unknownCommandText)
 	}
+}
+
+// registerUser creates or refreshes the account behind an update.
+func (b *Bot) registerUser(ctx context.Context, from *tgbotapi.User) (User, error) {
+	opCtx, cancel := context.WithTimeout(ctx, userOperationTimeout)
+	defer cancel()
+
+	user, created, err := b.users.Register(opCtx, ProfileFromTelegram(from))
+	if err != nil {
+		return User{}, err
+	}
+
+	if created {
+		b.log.Info("registered new user", "telegram_id", user.TelegramID)
+	}
+
+	return user, nil
+}
+
+// handleProfile renders the account details. Names are escaped because they
+// come from the Telegram profile and are rendered as HTML.
+func (b *Bot) handleProfile(ctx context.Context, chatID int64, user User) {
+	text := fmt.Sprintf(`<b>Your profile</b>
+
+<b>Telegram ID:</b> <code>%d</code>
+<b>Username:</b> %s
+<b>Name:</b> %s
+<b>Status:</b> %s
+<b>Registered:</b> %s`,
+		user.TelegramID,
+		html.EscapeString(user.UsernameLabel()),
+		html.EscapeString(user.DisplayName()),
+		user.Status.Label(),
+		formatRegistrationDate(user.RegisteredAt),
+	)
+
+	b.send(ctx, chatID, text)
+}
+
+// handleStatusChange implements the administrator-only /block and /unblock
+// commands.
+func (b *Bot) handleStatusChange(ctx context.Context, message *tgbotapi.Message, status UserStatus) {
+	if !b.isAdmin(message.From.ID) {
+		b.send(ctx, message.Chat.ID, adminOnlyText)
+		return
+	}
+
+	target, err := parseTelegramID(commandArguments(message))
+	if err != nil {
+		b.send(ctx, message.Chat.ID, blockUsageText)
+		return
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, userOperationTimeout)
+	defer cancel()
+
+	user, err := b.users.SetStatus(opCtx, target, status)
+	if errors.Is(err, ErrUserNotFound) {
+		b.send(ctx, message.Chat.ID, fmt.Sprintf("No account found for <code>%d</code>.", target))
+		return
+	}
+	if err != nil {
+		b.log.Error("could not change user status",
+			"telegram_id", target,
+			"status", string(status),
+			"error", b.sanitize(err),
+		)
+		b.send(ctx, message.Chat.ID, registrationErrorText)
+		return
+	}
+
+	b.log.Info("user status changed", "telegram_id", user.TelegramID, "status", string(user.Status))
+	b.send(ctx, message.Chat.ID,
+		fmt.Sprintf("Account <code>%d</code> is now <b>%s</b>.", user.TelegramID, user.Status.Label()))
+}
+
+// isAdmin reports whether the Telegram ID owns the admin commands.
+func (b *Bot) isAdmin(telegramID int64) bool {
+	return b.cfg.AdminTelegramID != 0 && telegramID == b.cfg.AdminTelegramID
+}
+
+// parseTelegramID reads the single argument of /block and /unblock.
+func parseTelegramID(raw string) (int64, error) {
+	fields := strings.Fields(raw)
+	if len(fields) != 1 {
+		return 0, ErrInvalidTelegramID
+	}
+
+	id, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || id <= 0 {
+		return 0, ErrInvalidTelegramID
+	}
+
+	return id, nil
 }
 
 // handleStatus reports process uptime and database health. The database check
@@ -252,6 +392,18 @@ func commandFrom(message *tgbotapi.Message) string {
 	}
 
 	return strings.ToLower(command)
+}
+
+// commandArguments returns everything after the command token. Like
+// commandFrom it parses the text, so commands still work for updates that
+// omit bot_command entities.
+func commandArguments(message *tgbotapi.Message) string {
+	fields := strings.SplitN(strings.TrimSpace(message.Text), " ", 2)
+	if len(fields) < 2 {
+		return ""
+	}
+
+	return strings.TrimSpace(fields[1])
 }
 
 // sanitize removes the bot token from errors before they reach the logs.

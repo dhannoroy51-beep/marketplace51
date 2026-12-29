@@ -120,6 +120,10 @@ func typeName(c tgbotapi.Chattable) string {
 }
 
 func newTestBot(api telegramClient, db *Database) *Bot {
+	return newTestBotWithStore(api, db, newFakeUserStore())
+}
+
+func newTestBotWithStore(api telegramClient, db *Database, store UserStore) *Bot {
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	cfg := &Config{
 		BotToken:        testBotToken,
@@ -129,17 +133,21 @@ func newTestBot(api telegramClient, db *Database) *Bot {
 		ShutdownTimeout: time.Second,
 	}
 
-	return newBot(api, cfg, logger, db)
+	return newBot(api, cfg, logger, db, store)
 }
 
 func commandUpdate(command string) tgbotapi.Update {
+	return messageUpdate(command, tgbotapi.User{ID: 7, UserName: "jamie", FirstName: "Jamie"})
+}
+
+func messageUpdate(text string, from tgbotapi.User) tgbotapi.Update {
 	return tgbotapi.Update{
 		UpdateID: 1,
 		Message: &tgbotapi.Message{
 			MessageID: 10,
-			From:      &tgbotapi.User{ID: 7, FirstName: "Jamie"},
-			Chat:      &tgbotapi.Chat{ID: 7, Type: "private"},
-			Text:      command,
+			From:      &from,
+			Chat:      &tgbotapi.Chat{ID: from.ID, Type: "private"},
+			Text:      text,
 		},
 	}
 }
@@ -402,5 +410,463 @@ func waitForRun(t *testing.T, done <-chan error) error {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() did not return after cancellation")
 		return nil
+	}
+}
+
+// fakeUserStore is an in-memory UserStore that mirrors the upsert semantics of
+// the MongoDB implementation, so handler tests need no database.
+type fakeUserStore struct {
+	mu            sync.Mutex
+	users         map[int64]User
+	registerErr   error
+	setStatusErr  error
+	registerCalls int
+	creations     int
+}
+
+func newFakeUserStore() *fakeUserStore {
+	return &fakeUserStore{users: make(map[int64]User)}
+}
+
+func (f *fakeUserStore) Register(_ context.Context, profile TelegramProfile) (User, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.registerCalls++
+
+	if f.registerErr != nil {
+		return User{}, false, f.registerErr
+	}
+
+	now := time.Now().UTC()
+	if existing, ok := f.users[profile.TelegramID]; ok {
+		existing.Username = profile.Username
+		existing.FirstName = profile.FirstName
+		existing.LastName = profile.LastName
+		existing.LastActiveAt = now
+		f.users[profile.TelegramID] = existing
+		return existing, false, nil
+	}
+
+	user := User{
+		TelegramID:   profile.TelegramID,
+		Username:     profile.Username,
+		FirstName:    profile.FirstName,
+		LastName:     profile.LastName,
+		Status:       UserStatusActive,
+		RegisteredAt: now,
+		LastActiveAt: now,
+	}
+	f.users[profile.TelegramID] = user
+	f.creations++
+
+	return user, true, nil
+}
+
+func (f *fakeUserStore) Get(_ context.Context, telegramID int64) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	user, ok := f.users[telegramID]
+	if !ok {
+		return User{}, ErrUserNotFound
+	}
+
+	return user, nil
+}
+
+func (f *fakeUserStore) SetStatus(_ context.Context, telegramID int64, status UserStatus) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.setStatusErr != nil {
+		return User{}, f.setStatusErr
+	}
+
+	user, ok := f.users[telegramID]
+	if !ok {
+		return User{}, ErrUserNotFound
+	}
+
+	user.Status = status
+	f.users[telegramID] = user
+
+	return user, nil
+}
+
+func (f *fakeUserStore) seed(users ...User) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, user := range users {
+		if user.RegisteredAt.IsZero() {
+			user.RegisteredAt = time.Now().UTC()
+		}
+		if user.Status == "" {
+			user.Status = UserStatusActive
+		}
+		f.users[user.TelegramID] = user
+	}
+}
+
+func (f *fakeUserStore) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.users)
+}
+
+func (f *fakeUserStore) creationCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.creations
+}
+
+func (f *fakeUserStore) registerCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.registerCalls
+}
+
+func lastText(t *testing.T, api *fakeTelegram) string {
+	t.Helper()
+
+	messages := api.sentMessages()
+	if len(messages) == 0 {
+		t.Fatal("no message was sent")
+	}
+
+	return messages[len(messages)-1].Text
+}
+
+func TestBotRegistersUserOnStart(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/start"))
+
+	user, err := store.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("Get() error = %v, want the registered user", err)
+	}
+
+	if user.TelegramID != 7 {
+		t.Errorf("TelegramID = %d, want 7", user.TelegramID)
+	}
+	if user.Username != "jamie" {
+		t.Errorf("Username = %q, want %q", user.Username, "jamie")
+	}
+	if user.FirstName != "Jamie" {
+		t.Errorf("FirstName = %q, want %q", user.FirstName, "Jamie")
+	}
+	if user.Status != UserStatusActive {
+		t.Errorf("Status = %q, want %q", user.Status, UserStatusActive)
+	}
+	if user.RegisteredAt.IsZero() || user.LastActiveAt.IsZero() {
+		t.Error("timestamps were not recorded")
+	}
+	if store.count() != 1 || store.creationCount() != 1 {
+		t.Errorf("users = %d, creations = %d, want 1 and 1", store.count(), store.creationCount())
+	}
+	if !strings.Contains(lastText(t, api), "Welcome") {
+		t.Errorf("reply = %q, want the welcome message", lastText(t, api))
+	}
+}
+
+func TestBotStartTwiceKeepsSingleUser(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/start"))
+	first, err := store.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	bot.handleUpdate(context.Background(), commandUpdate("/start"))
+	second, err := store.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	if store.count() != 1 {
+		t.Errorf("user count = %d, want a single record", store.count())
+	}
+	if store.creationCount() != 1 {
+		t.Errorf("creations = %d, want 1", store.creationCount())
+	}
+	if store.registerCount() != 2 {
+		t.Errorf("register calls = %d, want 2 (upsert on every /start)", store.registerCount())
+	}
+	if !first.RegisteredAt.Equal(second.RegisteredAt) {
+		t.Errorf("RegisteredAt changed: %v -> %v, want it preserved", first.RegisteredAt, second.RegisteredAt)
+	}
+}
+
+func TestBotUpdatesReturningUserProfile(t *testing.T) {
+	store := newFakeUserStore()
+	bot := newTestBotWithStore(newFakeTelegram(), nil, store)
+
+	bot.handleUpdate(context.Background(), messageUpdate("/start", tgbotapi.User{
+		ID: 7, UserName: "old_name", FirstName: "Old",
+	}))
+	before, err := store.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	bot.handleUpdate(context.Background(), messageUpdate("/start", tgbotapi.User{
+		ID: 7, UserName: "new_name", FirstName: "New", LastName: "Name",
+	}))
+
+	after, err := store.Get(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	if after.Username != "new_name" || after.FirstName != "New" || after.LastName != "Name" {
+		t.Errorf("profile = %+v, want the refreshed values", after)
+	}
+	if store.count() != 1 {
+		t.Errorf("user count = %d, want 1", store.count())
+	}
+	if !after.RegisteredAt.Equal(before.RegisteredAt) {
+		t.Error("registration date changed for a returning user")
+	}
+}
+
+func TestBotProfileShowsAccountDetails(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/profile"))
+
+	text := lastText(t, api)
+	for _, want := range []string{"Your profile", "<code>7</code>", "@jamie", "Jamie", "Active", "UTC"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("profile text = %q, want it to contain %q", text, want)
+		}
+	}
+}
+
+func TestBotProfileHandlesMissingUsername(t *testing.T) {
+	api := newFakeTelegram()
+	bot := newTestBotWithStore(api, nil, newFakeUserStore())
+
+	bot.handleUpdate(context.Background(), messageUpdate("/profile", tgbotapi.User{
+		ID: 11, FirstName: "Sam",
+	}))
+
+	text := lastText(t, api)
+	if !strings.Contains(text, "not set") {
+		t.Errorf("profile text = %q, want the username placeholder", text)
+	}
+	if !strings.Contains(text, "Sam") {
+		t.Errorf("profile text = %q, want the display name", text)
+	}
+}
+
+func TestBotProfileEscapesUserSuppliedNames(t *testing.T) {
+	api := newFakeTelegram()
+	bot := newTestBotWithStore(api, nil, newFakeUserStore())
+
+	bot.handleUpdate(context.Background(), messageUpdate("/profile", tgbotapi.User{
+		ID: 12, FirstName: "<b>Mallory</b>", UserName: "mal&lory",
+	}))
+
+	text := lastText(t, api)
+	if strings.Contains(text, "<b>Mallory</b>") {
+		t.Errorf("profile text = %q, want the name escaped", text)
+	}
+	if !strings.Contains(text, "&lt;b&gt;Mallory&lt;/b&gt;") {
+		t.Errorf("profile text = %q, want escaped HTML", text)
+	}
+	if !strings.Contains(text, "mal&amp;lory") {
+		t.Errorf("profile text = %q, want the username escaped", text)
+	}
+}
+
+func TestBotBlockedUserIsDenied(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	store.seed(User{TelegramID: 7, Username: "jamie", FirstName: "Jamie", Status: UserStatusBlocked})
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/profile"))
+
+	text := lastText(t, api)
+	if !strings.Contains(text, "blocked") {
+		t.Errorf("reply = %q, want the blocked notice", text)
+	}
+	if strings.Contains(text, "Your profile") {
+		t.Error("blocked user still received the profile screen")
+	}
+}
+
+func TestBotBlockedUserIsDeniedOnEveryFeature(t *testing.T) {
+	for _, command := range []string{"/start", "/help", "/ping", "/status", "/profile", "hello"} {
+		t.Run(command, func(t *testing.T) {
+			api := newFakeTelegram()
+			store := newFakeUserStore()
+			store.seed(User{TelegramID: 7, FirstName: "Jamie", Status: UserStatusBlocked})
+			bot := newTestBotWithStore(api, nil, store)
+
+			bot.handleUpdate(context.Background(), commandUpdate(command))
+
+			messages := api.sentMessages()
+			if len(messages) != 1 {
+				t.Fatalf("sent %d messages, want exactly the blocked notice", len(messages))
+			}
+			if !strings.Contains(messages[0].Text, "blocked") {
+				t.Errorf("reply = %q, want the blocked notice", messages[0].Text)
+			}
+		})
+	}
+}
+
+func TestBotRegistrationFailureIsReported(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	store.registerErr = errors.New("mongo unavailable")
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/start"))
+
+	if text := lastText(t, api); !strings.Contains(text, "could not load your account") {
+		t.Errorf("reply = %q, want the registration error notice", text)
+	}
+	if strings.Contains(lastText(t, api), "mongo unavailable") {
+		t.Error("internal database error leaked to the user")
+	}
+}
+
+func TestBotAdminCanBlockAndUnblockUser(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	store.seed(User{TelegramID: 99, FirstName: "Target"})
+	bot := newTestBotWithStore(api, nil, store)
+	bot.cfg.AdminTelegramID = 7
+
+	bot.handleUpdate(context.Background(), commandUpdate("/block 99"))
+
+	blocked, err := store.Get(context.Background(), 99)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if blocked.Status != UserStatusBlocked {
+		t.Errorf("status = %q, want %q", blocked.Status, UserStatusBlocked)
+	}
+	if !strings.Contains(lastText(t, api), "Blocked") {
+		t.Errorf("reply = %q, want a confirmation", lastText(t, api))
+	}
+
+	bot.handleUpdate(context.Background(), commandUpdate("/unblock 99"))
+
+	active, err := store.Get(context.Background(), 99)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if active.Status != UserStatusActive {
+		t.Errorf("status = %q, want %q", active.Status, UserStatusActive)
+	}
+}
+
+func TestBotAdminCommandsRejectedForNonAdmins(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	store.seed(User{TelegramID: 99, FirstName: "Target"})
+	bot := newTestBotWithStore(api, nil, store)
+	bot.cfg.AdminTelegramID = 500
+
+	bot.handleUpdate(context.Background(), commandUpdate("/block 99"))
+
+	target, err := store.Get(context.Background(), 99)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if target.Status != UserStatusActive {
+		t.Errorf("status = %q, want it unchanged", target.Status)
+	}
+	if !strings.Contains(lastText(t, api), "administrators") {
+		t.Errorf("reply = %q, want the admin-only notice", lastText(t, api))
+	}
+}
+
+func TestBotAdminCommandsAreDisabledWithoutAdminID(t *testing.T) {
+	api := newFakeTelegram()
+	store := newFakeUserStore()
+	store.seed(User{TelegramID: 99})
+	bot := newTestBotWithStore(api, nil, store)
+
+	bot.handleUpdate(context.Background(), commandUpdate("/block 99"))
+
+	if !strings.Contains(lastText(t, api), "administrators") {
+		t.Errorf("reply = %q, want the admin-only notice", lastText(t, api))
+	}
+}
+
+func TestBotBlockCommandValidatesArgument(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{name: "missing argument", command: "/block", want: "Usage"},
+		{name: "not a number", command: "/block abc", want: "Usage"},
+		{name: "unknown user", command: "/block 12345", want: "No account found"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := newFakeTelegram()
+			store := newFakeUserStore()
+			bot := newTestBotWithStore(api, nil, store)
+			bot.cfg.AdminTelegramID = 7
+
+			bot.handleUpdate(context.Background(), commandUpdate(tt.command))
+
+			if text := lastText(t, api); !strings.Contains(text, tt.want) {
+				t.Errorf("reply = %q, want it to contain %q", text, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseTelegramID(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    int64
+		wantErr bool
+	}{
+		{name: "valid", raw: "123456789", want: 123456789},
+		{name: "padded", raw: "  42  ", want: 42},
+		{name: "empty", raw: "", wantErr: true},
+		{name: "text", raw: "jamie", wantErr: true},
+		{name: "negative", raw: "-5", wantErr: true},
+		{name: "two values", raw: "1 2", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseTelegramID(tt.raw)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseTelegramID(%q) error = nil, want an error", tt.raw)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseTelegramID(%q) error = %v", tt.raw, err)
+			}
+			if got != tt.want {
+				t.Errorf("parseTelegramID(%q) = %d, want %d", tt.raw, got, tt.want)
+			}
+		})
 	}
 }

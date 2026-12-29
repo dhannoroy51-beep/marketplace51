@@ -33,6 +33,7 @@ type Config struct {
 	BotToken        string
 	MongoURI        string
 	MongoDatabase   string
+	AdminTelegramID int64
 	PollTimeout     time.Duration
 	ShutdownTimeout time.Duration
 	LogLevel        slog.Level
@@ -89,6 +90,13 @@ func loadConfig(getenv func(string) string) (*Config, error) {
 		problems = append(problems, err)
 	} else {
 		cfg.LogLevel = level
+	}
+
+	adminID, err := int64FromEnv(getenv, "ADMIN_TELEGRAM_ID")
+	if err != nil {
+		problems = append(problems, err)
+	} else {
+		cfg.AdminTelegramID = adminID
 	}
 
 	if len(problems) > 0 {
@@ -159,6 +167,21 @@ func durationFromEnv(getenv func(string) string, key string, fallback time.Durat
 	}
 
 	return time.Duration(seconds) * time.Second, nil
+}
+
+// int64FromEnv reads an optional positive identifier. Zero means "disabled".
+func int64FromEnv(getenv func(string) string, key string) (int64, error) {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return 0, nil
+	}
+
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive Telegram user ID", key)
+	}
+
+	return value, nil
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {
@@ -236,6 +259,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("mongo_database", c.MongoDatabase),
 		slog.String("mongo_host", redactURI(c.MongoURI)),
 		slog.String("bot_token", "[redacted]"),
+		slog.Int64("admin_telegram_id", c.AdminTelegramID),
 		slog.Duration("poll_timeout", c.PollTimeout),
 		slog.Duration("shutdown_timeout", c.ShutdownTimeout),
 		slog.String("log_level", c.LogLevel.String()),

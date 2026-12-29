@@ -54,7 +54,15 @@ func run() error {
 	}
 	defer closeDatabase(db, logger)
 
-	bot, err := NewBot(cfg, logger, db)
+	users := NewMongoUserStore(db)
+	indexCtx, cancelIndexes := context.WithTimeout(ctx, mongoConnectTimeout)
+	defer cancelIndexes()
+	if err := users.EnsureIndexes(indexCtx); err != nil {
+		return fmt.Errorf("prepare users collection: %w", err)
+	}
+	logger.Info("users collection ready", "collection", usersCollection, "index", telegramIDIndex)
+
+	bot, err := NewBot(cfg, logger, db, users)
 	if err != nil {
 		return err
 	}
