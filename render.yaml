@@ -1,0 +1,22 @@
+services:
+  - type: worker
+    name: telegram-marketplace-bot
+    runtime: go
+    plan: starter
+    region: frankfurt
+    buildCommand: go build -trimpath -ldflags="-s -w -X main.version=${RENDER_GIT_COMMIT:-dev}" -o bot .
+    startCommand: ./bot
+    autoDeployTrigger: commit
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: telegram_marketplace
+      - key: POLL_TIMEOUT_SECONDS
+        value: "30"
+      - key: SHUTDOWN_TIMEOUT_SECONDS
+        value: "20"
+      - key: LOG_LEVEL
+        value: info
